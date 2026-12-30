@@ -1,0 +1,337 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Create project
+        run: |
+          mkdir -p app/src/main/java/test/cam
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          rootProject.name = 'camtest'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.7.3' }
+          android {
+              namespace 'test.cam'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'test.cam.vendor'
+                  minSdk 30
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.CAMERA"/>
+              <application android:label="CamTest V2">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/test/cam/MainActivity.java <<'EOF'
+          package test.cam;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.*;
+          import android.content.pm.PackageManager;
+          import android.hardware.camera2.*;
+          import android.hardware.camera2.params.OutputConfiguration;
+          import android.hardware.camera2.params.SessionConfiguration;
+          import android.media.*;
+          import android.net.Uri;
+          import android.os.*;
+          import android.provider.MediaStore;
+          import android.util.Range;
+          import android.view.*;
+          import android.widget.*;
+          import java.util.*;
+
+          public class MainActivity extends Activity {
+              private final Handler handler = new Handler(Looper.getMainLooper());
+              private final float[] zooms = {1.0f, 0.6f, 3.0f};
+              private final int[] frames = new int[3];
+              private final long[] firstTs = new long[3];
+              private final long[] lastTs = new long[3];
+              private final Set<String> lenses = new LinkedHashSet<>();
+              private final String[] phaseLens = {"", "", ""};
+              private SurfaceView preview;
+              private TextView text;
+              private Button start;
+              private CameraDevice camera;
+              private CameraCaptureSession session;
+              private CaptureRequest.Builder request;
+              private MediaRecorder recorder;
+              private ParcelFileDescriptor file;
+              private Uri uri;
+              private long startTs;
+              private long startMs;
+              private float zoom = 1.0f;
+              private boolean running;
+              private String keys = "";
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                  start = new Button(this);
+                  start.setText("Начать тест (12 сек)");
+                  start.setOnClickListener(v -> begin());
+                  text = new TextView(this);
+                  text.setTextIsSelectable(true);
+                  preview = new SurfaceView(this);
+                  preview.getHolder().setFixedSize(1280, 720);
+                  Button copy = new Button(this);
+                  copy.setText("Копировать отчёт");
+                  copy.setOnClickListener(v -> ((ClipboardManager) getSystemService(CLIPBOARD_SERVICE))
+                          .setPrimaryClip(ClipData.newPlainText("cam", text.getText())));
+                  LinearLayout box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setPadding(30, 30, 30, 30);
+                  box.addView(start);
+                  box.addView(preview, new LinearLayout.LayoutParams(540, 960));
+                  box.addView(copy);
+                  box.addView(text);
+                  ScrollView scroll = new ScrollView(this);
+                  scroll.addView(box);
+                  setContentView(scroll);
+                  if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                      requestPermissions(new String[]{Manifest.permission.CAMERA}, 1);
+                  }
+              }
+
+              private void begin() {
+                  if (running || checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+                      return;
+                  }
+                  running = true;
+                  start.setEnabled(false);
+                  text.setText("Идёт запись...");
+                  Arrays.fill(frames, 0);
+                  Arrays.fill(phaseLens, "");
+                  lenses.clear();
+                  startTs = 0;
+                  zoom = 1.0f;
+                  try {
+                      ContentValues values = new ContentValues();
+                      values.put(MediaStore.Video.Media.DISPLAY_NAME, "camtest_" + System.currentTimeMillis() + ".mp4");
+                      values.put(MediaStore.Video.Media.MIME_TYPE, "video/mp4");
+                      values.put(MediaStore.Video.Media.RELATIVE_PATH, "DCIM/CamTest");
+                      uri = getContentResolver().insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values);
+                      file = getContentResolver().openFileDescriptor(uri, "rw");
+                      recorder = new MediaRecorder();
+                      recorder.setVideoSource(MediaRecorder.VideoSource.SURFACE);
+                      recorder.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4);
+                      recorder.setVideoEncoder(MediaRecorder.VideoEncoder.H264);
+                      recorder.setVideoSize(1920, 1080);
+                      recorder.setVideoFrameRate(60);
+                      recorder.setVideoEncodingBitRate(20000000);
+                      recorder.setOrientationHint(90);
+                      recorder.setOutputFile(file.getFileDescriptor());
+                      recorder.prepare();
+                      CameraManager manager = (CameraManager) getSystemService(CAMERA_SERVICE);
+                      manager.openCamera("0", new CameraDevice.StateCallback() {
+                          @Override
+                          public void onOpened(CameraDevice device) {
+                              camera = device;
+                              configure();
+                          }
+
+                          @Override
+                          public void onDisconnected(CameraDevice device) {
+                              fail("камера отключилась");
+                          }
+
+                          @Override
+                          public void onError(CameraDevice device, int error) {
+                              fail("ошибка камеры " + error);
+                          }
+                      }, handler);
+                  } catch (Exception e) {
+                      fail(e.toString());
+                  }
+              }
+
+              private void vendor(String name, int value) {
+                  String full = "samsung.android.control." + name;
+                  try {
+                      request.set(new CaptureRequest.Key<Integer>(full, Integer.class), value);
+                      keys += name + ": принят\n";
+                  } catch (Exception e) {
+                      keys += name + ": отклонён\n";
+                  }
+              }
+
+              private void configure() {
+                  try {
+                      Surface screen = preview.getHolder().getSurface();
+                      Surface video = recorder.getSurface();
+                      request = camera.createCaptureRequest(CameraDevice.TEMPLATE_RECORD);
+                      request.addTarget(screen);
+                      request.addTarget(video);
+                      request.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, new Range<>(15, 60));
+                      keys = "";
+                      vendor("shootingMode", 3);
+                      vendor("recordingMinFps", 15);
+                      vendor("recordingMaxFps", 60);
+                      OutputConfiguration videoOutput = new OutputConfiguration(video);
+                      if (Build.VERSION.SDK_INT >= 33) {
+                          long[] cases = ((CameraManager) getSystemService(CAMERA_SERVICE))
+                                  .getCameraCharacteristics("0")
+                                  .get(CameraCharacteristics.SCALER_AVAILABLE_STREAM_USE_CASES);
+                          if (cases != null) {
+                              for (long c : cases) {
+                                  if (c == 0x410000L) {
+                                      videoOutput.setStreamUseCase(c);
+                                      keys += "режим записи Samsung: включён\n";
+                                  }
+                              }
+                          }
+                      }
+                      request.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoom);
+                      SessionConfiguration config = new SessionConfiguration(
+                              SessionConfiguration.SESSION_REGULAR,
+                              Arrays.asList(new OutputConfiguration(screen), videoOutput),
+                              getMainExecutor(),
+                              new CameraCaptureSession.StateCallback() {
+                                  @Override
+                                  public void onConfigured(CameraCaptureSession s) {
+                                      session = s;
+                                      try {
+                                          send();
+                                          recorder.start();
+                                          startMs = SystemClock.elapsedRealtime();
+                                          tick();
+                                      } catch (Exception e) {
+                                          fail(e.toString());
+                                      }
+                                  }
+
+                                  @Override
+                                  public void onConfigureFailed(CameraCaptureSession s) {
+                                      fail("режим не поддерживается");
+                                  }
+                              });
+                      config.setSessionParameters(request.build());
+                      request.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, new Range<>(60, 60));
+                      camera.createCaptureSession(config);
+                  } catch (Exception e) {
+                      fail(e.toString());
+                  }
+              }
+
+              private void send() throws CameraAccessException {
+                  session.setRepeatingRequest(request.build(), new CameraCaptureSession.CaptureCallback() {
+                      @Override
+                      public void onCaptureCompleted(CameraCaptureSession s, CaptureRequest r, TotalCaptureResult result) {
+                          count(result);
+                      }
+                  }, handler);
+              }
+
+              private void count(TotalCaptureResult result) {
+                  Long ts = result.get(CaptureResult.SENSOR_TIMESTAMP);
+                  if (ts == null || !running) return;
+                  if (startTs == 0) startTs = ts;
+                  double t = (ts - startTs) / 1e9;
+                  int phase = (int) (t / 4);
+                  String lens = result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID);
+                  if (lens != null) lenses.add(lens);
+                  // первую секунду каждого участка не считаем: там идёт переход
+                  if (phase > 2 || t - phase * 4 < 1) return;
+                  if (frames[phase] == 0) firstTs[phase] = ts;
+                  lastTs[phase] = ts;
+                  frames[phase]++;
+                  if (lens != null) phaseLens[phase] = lens;
+              }
+
+              private void tick() {
+                  if (!running) return;
+                  double t = (SystemClock.elapsedRealtime() - startMs) / 1000.0;
+                  if (t >= 12) {
+                      finishTest();
+                      return;
+                  }
+                  int phase = (int) (t / 4);
+                  float from = zooms[Math.max(phase - 1, 0)];
+                  float part = (float) Math.min((t - phase * 4) / 0.8, 1.0);
+                  float next = from * (float) Math.pow(zooms[phase] / from, part);
+                  if (Math.abs(next - zoom) > 0.001f) {
+                      zoom = next;
+                      try {
+                          request.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoom);
+                          send();
+                      } catch (Exception e) {
+                          fail(e.toString());
+                          return;
+                      }
+                  }
+                  handler.postDelayed(this::tick, 33);
+              }
+
+              private void finishTest() {
+                  running = false;
+                  StringBuilder s = new StringBuilder("Тест 2 (настройки Samsung)\n");
+                  for (int i = 0; i < 3; i++) {
+                      double fps = frames[i] > 1 ? (frames[i] - 1) * 1e9 / (lastTs[i] - firstTs[i]) : 0;
+                      s.append(zooms[i]).append("x: ").append(Math.round(fps)).append(" fps, линза ID ")
+                              .append(phaseLens[i]).append("\n");
+                  }
+                  s.append("Все линзы за тест: ").append(lenses).append("\n");
+                  close();
+                  s.append(keys).append("Видео: DCIM/CamTest\n");
+                  text.setText(s.toString());
+              }
+
+              private void fail(String why) {
+                  running = false;
+                  close();
+                  text.setText("Не получилось: " + why);
+              }
+
+              private void close() {
+                  handler.removeCallbacksAndMessages(null);
+                  try { if (session != null) session.stopRepeating(); } catch (Exception e) { }
+                  try { if (recorder != null) recorder.stop(); } catch (Exception e) { }
+                  if (recorder != null) recorder.release();
+                  if (camera != null) camera.close();
+                  try { if (file != null) file.close(); } catch (Exception e) { }
+                  session = null;
+                  recorder = null;
+                  camera = null;
+                  file = null;
+                  start.setEnabled(true);
+              }
+
+              @Override
+              protected void onPause() {
+                  super.onPause();
+                  if (running) fail("приложение свернули");
+              }
+          }
+          EOF
+      - name: Build
+        run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CamTestV2
+          path: app/build/outputs/apk/debug/app-debug.apk
